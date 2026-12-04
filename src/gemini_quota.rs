@@ -64,20 +64,87 @@ fn redirect_target(current:&str,location:&str)->Option<String>{
     // Google 会把邮箱形式的 authuser 规范化为账号编号；只跟随同站的用量查询。
     (target.scheme()=="https" && target.host_str()==Some("gemini.google.com") && target.port_or_known_default()==Some(443) && target.username().is_empty() && target.password().is_none() && target.path().ends_with("/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery")).then(||target.into())
 }
-fn request(agent:&ureq::Agent,url:&str,session:&Session)->Result<Snapshot,(String,u64)>{
+fn cookie_domain_allowed(domain:&str)->bool{
+    let normalized=domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    matches!(normalized.as_str(),"google.com"|"gemini.google.com")
+}
+fn cookie_path_allowed(path:&str)->bool{
+    let path=path.trim();
+    if path.is_empty() || path=="/"{return true;}
+    let target="/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
+    target==path || target.strip_prefix(path.trim_end_matches('/')).is_some_and(|rest|rest.starts_with('/'))
+}
+fn cookie_expired(value:&str)->bool{
+    let value=value.trim();
+    if value.contains("1970"){return true;}
+    let normalized=value.replace('-'," ");
+    chrono::DateTime::parse_from_rfc2822(&normalized).is_ok_and(|dt|dt.timestamp()<=chrono::Utc::now().timestamp())
+}
+fn merge_set_cookies(current:&str,headers:&[&str])->Option<String>{
+    if headers.is_empty(){return None;}
+    let mut pairs:Vec<(String,String)>=current.split(';').filter_map(|part|{
+        let (name,value)=part.trim().split_once('=')?;
+        let name=name.trim();let value=value.trim();
+        (!name.is_empty()).then(||(name.to_owned(),value.to_owned()))
+    }).collect();
+    let mut changed=false;
+    for raw in headers{
+        if !raw.is_ascii() || raw.bytes().any(|b|b<32 || b==127){continue;}
+        let mut parts=raw.split(';');
+        let Some((name,value))=parts.next().and_then(|first|first.trim().split_once('=')) else{continue;};
+        let name=name.trim();let value=value.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace){continue;}
+        let mut allowed=true;let mut remove=value.is_empty();
+        for attr in parts{
+            let attr=attr.trim();if attr.is_empty(){continue;}
+            if let Some((k,v))=attr.split_once('='){
+                let k=k.trim();let v=v.trim();
+                if k.eq_ignore_ascii_case("domain") && !cookie_domain_allowed(v){allowed=false;break;}
+                if k.eq_ignore_ascii_case("path") && !cookie_path_allowed(v){allowed=false;break;}
+                if k.eq_ignore_ascii_case("max-age") && v.parse::<i64>().is_ok_and(|s|s<=0){remove=true;}
+                if k.eq_ignore_ascii_case("expires") && cookie_expired(v){remove=true;}
+            }
+        }
+        if !allowed{continue;}
+        if remove{
+            let before=pairs.len();
+            pairs.retain(|(k,_)|k!=name);
+            if pairs.len()!=before{changed=true;}
+        }else if let Some(slot)=pairs.iter_mut().find(|(k,_)|k==name){
+            if slot.1!=value{slot.1=value.to_owned();changed=true;}
+            let before=pairs.len();
+            let mut seen=false;
+            pairs.retain(|(k,_)|if k==name{let keep=!seen;seen=true;keep}else{true});
+            if pairs.len()!=before{changed=true;}
+        }else{
+            pairs.push((name.to_owned(),value.to_owned()));
+            changed=true;
+        }
+    }
+    if !changed{return None;}
+    let merged=pairs.into_iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+    cookie(&merged).ok().filter(|next|next!=current)
+}
+fn request(agent:&ureq::Agent,url:&str,session:&mut Session)->Result<Snapshot,(String,u64)>{
     let mut current=url.to_owned();
+    let mut working_cookie=session.cookie.clone();
     for _ in 0..3{
-    let response=agent.get(&current).set("Cookie",&session.cookie).set("Accept","application/json").set("Referer","https://gemini.google.com/usage").set("User-Agent","Mozilla/5.0 Daozai").call().map_err(|e|match e{
+    let response=agent.get(&current).set("Cookie",&working_cookie).set("Accept","application/json").set("Referer","https://gemini.google.com/usage").set("User-Agent","Mozilla/5.0 Daozai").call().map_err(|e|match e{
         ureq::Error::Status(401|403,_)=>(LOGIN_ERROR.into(),0),
         ureq::Error::Status(429,r)=>("Gemini 请求过于频繁，稍后自动重试".into(),r.header("Retry-After").and_then(|s|s.parse().ok()).unwrap_or(180).clamp(30,3600)),
         ureq::Error::Status(n,_)=>(format!("Gemini 额度服务暂不可用（{n}）"),60),
         _=>("无法连接 Gemini，请检查网络或代理".into(),30)
     })?;
+    if let Some(updated)=merge_set_cookies(&working_cookie,&response.all("Set-Cookie")){
+        working_cookie=updated;
+    }
     if (300..400).contains(&response.status()){
         current=response.header("Location").and_then(|to|redirect_target(&current,to)).ok_or_else(||(LOGIN_ERROR.into(),0))?;continue;
     }
     let mut body=String::new();response.into_reader().take(1024*1024).read_to_string(&mut body).map_err(|_|("读取 Gemini 额度失败".into(),30))?;
-    return decode(&body).map_err(|e|(e,60));
+    let snapshot=decode(&body).map_err(|e|(e,60))?;
+    session.cookie=working_cookie;
+    return Ok(snapshot);
     }
     Err((LOGIN_ERROR.into(),0))
 }
@@ -113,7 +180,11 @@ fn load(account:&Account)->Result<Session,String>{
 pub fn forget(account:&Account){if let Some(path)=account.slot.as_deref().and_then(|s|session_path(s).ok()){let _=fs::remove_file(path);}}
 pub fn address(account:&Account)->Option<String>{load(account).ok().map(|s|s.email)}
 pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>{
-    let session=load(account).map_err(|e|(e,0))?;request(agent,&request_url(&session.email),&session)
+    let mut session=load(account).map_err(|e|(e,0))?;
+    let before=session.cookie.clone();
+    let snapshot=request(agent,&request_url(&session.email),&mut session)?;
+    if session.cookie!=before{let _=save(&session);}
+    Ok(snapshot)
 }
 pub struct Connected {pub slot:String,pub label:String,pub snapshot:Snapshot,session:Session}
 impl Connected {pub fn finish(self)->Result<Self,String>{save(&self.session)?;Ok(self)}}
@@ -122,13 +193,13 @@ impl Connect {
     pub fn start(alias:String,address:String,header:Option<String>,expected:Option<String>)->Self{
         let(tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let stopped=cancel.clone();
         std::thread::spawn(move||{let result=(||{
-            let session=if let Some(header)=header{Session{email:email(&address)?,cookie:cookie(&header)?}}else{
+            let mut session=if let Some(header)=header{Session{email:email(&address)?,cookie:cookie(&header)?}}else{
                 #[cfg(windows)]{browser::login(&address,&stopped)?}
                 #[cfg(not(windows))]{return Err("Chrome 原生连接暂仅支持 Windows，可使用手动 Cookie 连接".into());}
             };
             if stopped.load(Ordering::Relaxed){return Err("已取消 Gemini 连接".into());}
             if expected.as_deref().is_some_and(|s|s!=slot(&session.email)){return Err("当前浏览器是另一个 Google 账号，请切回原账号后重新连接".into());}
-            let snapshot=request(&super::http_agent(),&request_url(&session.email),&session).map_err(|e|e.0)?;
+            let snapshot=request(&super::http_agent(),&request_url(&session.email),&mut session).map_err(|e|e.0)?;
             if stopped.load(Ordering::Relaxed){return Err("已取消 Gemini 连接".into());}
             let slot=slot(&session.email);let label=if alias.trim().is_empty(){format!("Gemini · {}",session.email)}else{alias.trim().into()};
             Ok(Connected{slot,label,snapshot,session})
@@ -176,8 +247,42 @@ mod tests {
     #[cfg(windows)] #[test] fn gemini_windows_storage_is_encrypted_and_roundtrips(){let raw=b"{\"email\":\"synthetic@example.com\",\"cookie\":\"SID=synthetic-secret\"}";let sealed=protect(raw,true).unwrap();assert!(!sealed.windows(16).any(|w|w==b"synthetic-secret"));assert_eq!(protect(&sealed,false).unwrap(),raw);let mut corrupt=sealed;corrupt[24]^=1;assert!(protect(&corrupt,false).is_err());}
     #[test] fn gemini_read_only_request_does_not_echo_private_errors(){
         use std::net::TcpListener;let server=TcpListener::bind("127.0.0.1:0").unwrap();let url=format!("http://{}/quota",server.local_addr().unwrap());
-        let task=std::thread::spawn(move||{let(mut stream,_)=server.accept().unwrap();let mut bytes=[0u8;4096];let n=stream.read(&mut bytes).unwrap();let raw=String::from_utf8_lossy(&bytes[..n]);assert!(raw.starts_with("GET /quota HTTP/1.1"));assert!(raw.to_ascii_lowercase().contains("cookie: sid=synthetic"));use std::io::Write;stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\nprivate-secret").unwrap();});
-        let session=Session{email:"synthetic@example.com".into(),cookie:"SID=synthetic".into()};let error=request(&ureq::AgentBuilder::new().redirects(0).build(),&url,&session).unwrap_err();assert!(error.0.contains("重新连接"));assert!(!error.0.contains("private-secret"));task.join().unwrap();
+        let task=std::thread::spawn(move||{let(mut stream,_)=server.accept().unwrap();let mut bytes=[0u8;4096];let n=stream.read(&mut bytes).unwrap();let raw=String::from_utf8_lossy(&bytes[..n]);assert!(raw.starts_with("GET /quota HTTP/1.1"));assert!(raw.to_ascii_lowercase().contains("cookie: sid=synthetic"));use std::io::Write;stream.write_all(b"HTTP/1.1 403 Forbidden\r\nSet-Cookie: SIDCC=ignored; Domain=.google.com; Path=/\r\nContent-Length: 14\r\nConnection: close\r\n\r\nprivate-secret").unwrap();});
+        let mut session=Session{email:"synthetic@example.com".into(),cookie:"SID=synthetic".into()};let error=request(&ureq::AgentBuilder::new().redirects(0).build(),&url,&mut session).unwrap_err();assert!(error.0.contains("重新连接"));assert!(!error.0.contains("private-secret"));assert_eq!(session.cookie,"SID=synthetic");task.join().unwrap();
+    }
+    #[test] fn gemini_set_cookie_merges_valid_updates_and_ignores_unrelated_headers(){
+        let base="SID=primary; __Secure-1PSIDTS=old-ts; NID=keep";
+        let merged=merge_set_cookies(base,&[
+            "__Secure-1PSIDTS=new-ts; Domain=.google.com; Path=/; Secure; HttpOnly",
+            "SIDCC=fresh-cc; Domain=gemini.google.com; Path=/",
+            "EVIL=drop; Domain=evil.invalid; Path=/",
+            "OTHER_PATH=drop; Domain=.google.com; Path=/settings",
+            "NID=; Domain=.google.com; Path=/; Max-Age=0",
+            "BAD=\x01ctrl; Domain=.google.com; Path=/",
+        ]).unwrap();
+        assert_eq!(merged,"SID=primary; __Secure-1PSIDTS=new-ts; SIDCC=fresh-cc");
+        assert!(merge_set_cookies("SID=only",&["SID=; Domain=.google.com; Path=/; Max-Age=0"]).is_none());
+        assert!(merge_set_cookies(base,&["__Secure-1PSIDTS=old-ts; Domain=.google.com; Path=/"]).is_none());
+    }
+    #[test] fn gemini_successful_request_updates_session_cookies(){
+        use std::{io::Write,net::TcpListener};
+        let body=format!(")]}}'\n{}",response(json!(0.25),json!(0.10)));
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/quota",server.local_addr().unwrap());
+        let task=std::thread::spawn(move||{
+            let(mut stream,_)=server.accept().unwrap();
+            let mut bytes=[0u8;4096];let _=stream.read(&mut bytes).unwrap();
+            let reply=format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: __Secure-1PSIDTS=rotated-ts; Domain=.google.com; Path=/; Secure; HttpOnly\r\nSet-Cookie: SIDCC=new-cc; Domain=.google.com; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let mut session=Session{email:"synthetic@example.com".into(),cookie:"SID=primary; __Secure-1PSIDTS=old-ts".into()};
+        let snapshot=request(&ureq::AgentBuilder::new().redirects(0).build(),&url,&mut session).unwrap();
+        task.join().unwrap();
+        assert_eq!(snapshot.windows.len(),2);
+        assert_eq!(session.cookie,"SID=primary; __Secure-1PSIDTS=rotated-ts; SIDCC=new-cc");
     }
     #[test]
     #[ignore="按需只读验证已有 Gemini 加密会话，不更新配置"]
