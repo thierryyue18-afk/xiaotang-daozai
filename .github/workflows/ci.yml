@@ -37,6 +37,15 @@ jobs:
         run: |
           $compiler = ./scripts/get-nsis.ps1 -Directory $env:RUNNER_TEMP
           ./scripts/package.ps1 -NsisCompiler $compiler
+      - name: 上传 Windows 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: daozai-windows-x64
+          path: |
+            dist/Daozai-v*-windows-x64.zip
+            dist/Daozai-Setup-v*-x64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
       - name: 验证正式程序的诊断归档
         shell: pwsh
         run: ./tests/diagnostics_archive.ps1
